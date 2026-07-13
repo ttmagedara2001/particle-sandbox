@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Particle Planet Sandbox</title>
+    <style>
+        /* ---------- Reset & Base ---------- */
+        *, *::before, *::after { box-sizing: border-box; }
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #050505;
+            font-family: 'Segoe UI', Arial, sans-serif;
+        }
+        canvas { display: block; }
+
+        /* ---------- Gesture HUD Overlay ---------- */
+        #gesture-hud {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            z-index: 100;
+
+            /* Typography */
+            font-family: 'Courier New', 'Segoe UI', monospace;
+            font-size: 1.05rem;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #00ffcc;
+
+            /* Glassmorphism panel */
+            background: rgba(0, 0, 0, 0.52);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            border: 1px solid rgba(0, 255, 204, 0.25);
+            border-radius: 10px;
+            padding: 10px 20px;
+
+            /* Neon glow */
+            box-shadow:
+                0 0 8px rgba(0, 255, 204, 0.18),
+                0 0 20px rgba(0, 255, 204, 0.08),
+                inset 0 0 12px rgba(0, 255, 204, 0.04);
+            text-shadow: 0 0 8px rgba(0, 255, 204, 0.7);
+
+            /* Smooth value transitions */
+            transition: color 0.2s ease, text-shadow 0.2s ease;
+
+            /* Prevent layout shift from long labels */
+            white-space: nowrap;
+            min-width: 280px;
+        }
+
+        /* Pulse the glow when an active gesture fires */
+        #gesture-hud.active {
+            text-shadow: 0 0 12px #00ffcc, 0 0 28px rgba(0, 255, 204, 0.6);
+            color: #afffef;
+        }
+
+        /* Label prefix styling */
+        #gesture-hud .hud-label {
+            color: rgba(0, 255, 204, 0.5);
+            font-size: 0.68rem;
+            letter-spacing: 0.14em;
+            display: block;
+            margin-bottom: 2px;
+        }
+
+        /* Connection status dot */
+        #ws-status {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            z-index: 100;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: #ff4444;
+            box-shadow: 0 0 6px #ff4444;
+            transition: background 0.4s, box-shadow 0.4s;
+        }
+        #ws-status.connected {
+            background: #00ffcc;
+            box-shadow: 0 0 8px #00ffcc;
+        }
+    </style>
+
+    <!-- Three.js CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+
+    <!-- ── Gesture HUD ──────────────────────────────────────── -->
+    <div id="gesture-hud">
+        <span class="hud-label">ACTIVE GESTURE</span>
+        <span id="gesture-value">IDLE (HOLDING POSITION)</span>
+    </div>
+
+    <!-- WebSocket connection indicator (top-right dot) -->
+    <div id="ws-status" title="WebSocket connection status"></div>
+
+    <script>
+        // ═══════════════════════════════════════════════════════
+        // 1. Core WebGL Scene Configuration Architecture
+        // ═══════════════════════════════════════════════════════
+        const scene    = new THREE.Scene();
+        const camera   = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // ═══════════════════════════════════════════════════════
+        // 2. Build the Planet out of individual Particle Nodes
+        // ═══════════════════════════════════════════════════════
+        const particleCount = 4000;
+        const geometry      = new THREE.BufferGeometry();
+        const positions     = new Float32Array(particleCount * 3);
+        const originPositions = new Float32Array(particleCount * 3); // for return-to-home
+        const velocities    = new Float32Array(particleCount * 3);
+
+        for (let i = 0; i < particleCount * 3; i += 3) {
+            // Uniform spherical distribution via spherical coordinates
+            const u     = Math.random();
+            const v     = Math.random();
+            const theta = u * 2.0 * Math.PI;
+            const phi   = Math.acos(2.0 * v - 1.0);
+            const radius = 2.0;
+
+            const x = radius * Math.sin(phi) * Math.cos(theta);
+            const y = radius * Math.sin(phi) * Math.sin(theta);
+            const z = radius * Math.cos(phi);
+
+            positions[i]     = x;
+            positions[i + 1] = y;
+            positions[i + 2] = z;
+
+            // Store origin so we can lerp particles back after scatter
+            originPositions[i]     = x;
+            originPositions[i + 1] = y;
+            originPositions[i + 2] = z;
+
+            // Outward explosion velocity proportional to starting position
+            velocities[i]     = x * 0.2;
+            velocities[i + 1] = y * 0.2;
+            velocities[i + 2] = z * 0.2;
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        const material = new THREE.PointsMaterial({
+            color: 0x00ffcc,
+            size: 0.04,
+            transparent: true,
+            opacity: 0.85,
+        });
+
+        const particleSystem = new THREE.Points(geometry, material);
+        scene.add(particleSystem);
+
+        // Faint ambient starfield background
+        const starGeo = new THREE.BufferGeometry();
+        const starPos = new Float32Array(6000 * 3);
+        for (let i = 0; i < 6000 * 3; i++) {
+            starPos[i] = (Math.random() - 0.5) * 200;
+        }
+        starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+        scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0x334455, size: 0.06 })));
+
+        camera.position.z = 5;
+
+        // ═══════════════════════════════════════════════════════
+        // 3. Animation State Variables
+        // ═══════════════════════════════════════════════════════
+        let targetScale = 1.0;
+        let isExploded  = false;
+        let explodeTimer = 0;
+        const EXPLODE_DURATION = 400; // ms
+
+        // ═══════════════════════════════════════════════════════
+        // 4. HUD Helper
+        // ═══════════════════════════════════════════════════════
+        const hudEl         = document.getElementById('gesture-hud');
+        const gestureValueEl = document.getElementById('gesture-value');
+        const wsStatusEl    = document.getElementById('ws-status');
+
+        let hudPulseTimer = null;
+
+        function updateHUD(gestureText) {
+            gestureValueEl.innerText = gestureText;
+            document.getElementById('gesture-hud').innerText = "Active Gesture: " + gestureText;
+
+            // Pulse glow for any non-idle gesture
+            const isIdle = gestureText.includes('IDLE');
+            hudEl.classList.toggle('active', !isIdle);
+
+            // Auto-clear the pulse after 600 ms of no updates
+            clearTimeout(hudPulseTimer);
+            hudPulseTimer = setTimeout(() => hudEl.classList.remove('active'), 600);
+        }
+
+        // ═══════════════════════════════════════════════════════
+        // 5. WebSocket Bridge
+        // ═══════════════════════════════════════════════════════
+        function connectWebSocket() {
+            const ws = new WebSocket("ws://127.0.0.1:8765");
+
+            ws.onopen = () => {
+                console.log("[WS] Connected to hand-tracking server.");
+                wsStatusEl.classList.add('connected');
+            };
+
+            ws.onclose = () => {
+                console.warn("[WS] Connection closed. Retrying in 2 s…");
+                wsStatusEl.classList.remove('connected');
+                setTimeout(connectWebSocket, 2000); // auto-reconnect
+            };
+
+            ws.onerror = (err) => {
+                console.error("[WS] Error:", err);
+                wsStatusEl.classList.remove('connected');
+            };
+
+            ws.onmessage = (event) => {
+                // ── Parse incoming JSON payload ──────────────────
+                const data = JSON.parse(event.data);  // NOTE: must be JSON (capital) not json
+
+                // Map spatial coordinates to graphics matrix updates
+                targetScale = data.zoom;
+                particleSystem.rotation.y += data.rotateX * 0.05;
+                particleSystem.rotation.x += data.rotateY * 0.05;
+
+                if (data.scatter) {
+                    isExploded  = true;
+                    explodeTimer = performance.now();
+                }
+
+                // ── Update gesture HUD overlay ───────────────────
+                document.getElementById('gesture-hud').innerText = "Active Gesture: " + data.gesture;
+            };
+        }
+
+        connectWebSocket();
+
+        // ═══════════════════════════════════════════════════════
+        // 6. Graphics Render Loop
+        // ═══════════════════════════════════════════════════════
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Smooth scale interpolation
+            particleSystem.scale.x += (targetScale - particleSystem.scale.x) * 0.1;
+            particleSystem.scale.y += (targetScale - particleSystem.scale.y) * 0.1;
+            particleSystem.scale.z += (targetScale - particleSystem.scale.z) * 0.1;
+
+            const posAttr = geometry.attributes.position;
+            const now     = performance.now();
+
+            if (isExploded) {
+                // Drive particles outward along their velocity vectors
+                for (let i = 0; i < particleCount * 3; i++) {
+                    posAttr.array[i] += velocities[i];
+                }
+                // Stop explosion after duration window
+                if (now - explodeTimer > EXPLODE_DURATION) {
+                    isExploded = false;
+                }
+            } else {
+                // Smoothly lerp every particle back toward its origin home position
+                for (let i = 0; i < particleCount * 3; i++) {
+                    posAttr.array[i] += (originPositions[i] - posAttr.array[i]) * 0.06;
+                }
+            }
+
+            posAttr.needsUpdate = true;
+
+            // Slow ambient auto-rotation when no hand is detected
+            particleSystem.rotation.y += 0.0008;
+
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>
